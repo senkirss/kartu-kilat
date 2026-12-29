@@ -49,12 +49,12 @@ function localDB(){let LS=null;try{LS=window.localStorage}catch(e){}const PRE='w
  const clean=p=>String(p).replace(/^\/+|\/+$/g,'');
  const listen=(p,cb)=>{const s={cb,read:readOf(p),on:true};subs.push(s);setTimeout(()=>{if(s.on)try{s.cb(s.read())}catch(e){}},0);return()=>{s.on=false}};
  return{doc(p){p=clean(p);return{get:async()=>docSnap(p),set:async d=>{sset(PRE+p,JSON.stringify(d));bump()},onSnapshot:cb=>listen(p,cb)}},collection(p){p=clean(p);return{onSnapshot:cb=>listen(p,cb)}}}}
-function mqttConnect(url){return new Promise((res,rej)=>{const NS='kartukilat/v1/',enc=new TextEncoder(),dec=new TextDecoder(),listen=new Map(),outbox=[];let ws=null,conn=false,ever=false,dead=false,pid=0,pingT=null,reT=null,ct=null;
+function mqttConnect(url){return new Promise((res,rej)=>{const NS='kartukilat/v1/',enc=new TextEncoder(),dec=new TextDecoder(),listen=new Map(),outbox=new Map();let ws=null,conn=false,ever=false,dead=false,pid=0,pingT=null,reT=null,ct=null;
  const utf8=s=>{const b=enc.encode(s);return[b.length>>8,b.length&255,...b]};
  const vlen=n=>{const o=[];do{let d=n&127;n>>>=7;if(n)d|=128;o.push(d)}while(n);return o};
  const pkt=(h,b)=>Uint8Array.from([h,...vlen(b.length),...b]);
  const send=u=>{try{ws.send(u);return true}catch(e){return false}};
- const pub=(topic,payload,retain)=>{const u=pkt(0x30|(retain?1:0),[...utf8(topic),...enc.encode(payload)]);if(!conn||!send(u))outbox.push(u)};
+ const pub=(topic,payload,retain)=>{const u=pkt(0x30|(retain?1:0),[...utf8(topic),...enc.encode(payload)]);if(!conn||!send(u))outbox.set(topic,u)};
  const npid=()=>{pid=pid%65535+1;return[pid>>8,pid&255]};
  const sub=f=>{if(conn){const[a,b]=npid();send(pkt(0x82,[a,b,...utf8(f),0]))}};
  const unsub=f=>{if(conn){const[a,b]=npid();send(pkt(0xA2,[a,b,...utf8(f)]))}};
@@ -64,7 +64,7 @@ function mqttConnect(url){return new Promise((res,rej)=>{const NS='kartukilat/v1
  let buf=new Uint8Array(0);
  const parse=()=>{for(;;){if(buf.length<2)return;let mult=1,len=0,i=1,b=0;do{if(i>=buf.length)return;b=buf[i++];len+=(b&127)*mult;mult*=128}while(b&128);if(buf.length<i+len)return;const h=buf[0],body=buf.subarray(i,i+len);buf=buf.slice(i+len);if(h>>4===3){const tl=(body[0]<<8)|body[1],topic=dec.decode(body.subarray(2,2+tl));let p=2+tl;const q=(h>>1)&3;if(q){const id=(body[p]<<8)|body[p+1];p+=2;if(q===1)send(Uint8Array.from([0x40,2,id>>8,id&255]))}dispatch(topic,dec.decode(body.subarray(p)))}}};
  const onData=d=>{const nb=new Uint8Array(buf.length+d.length);nb.set(buf);nb.set(d,buf.length);buf=nb;parse()};
- const getDoc=topic=>new Promise(r=>{let done=false;const off=add(topic,(t,pl)=>{if(done)return;done=true;clearTimeout(tm);off();r({exists:true,data:()=>JSON.parse(pl)})});const tm=setTimeout(()=>{if(done)return;done=true;off();r({exists:false,data:()=>undefined})},2000)});
+ const getDoc=topic=>new Promise(r=>{let done=false;const off=add(topic,(t,pl)=>{if(done)return;done=true;clearTimeout(tm);off();r({exists:true,data:()=>JSON.parse(pl)})});const tm=setTimeout(()=>{if(done)return;done=true;off();r({exists:false,data:()=>undefined})},1500)});
  const clean=p=>String(p).replace(/^\/+|\/+$/g,'');
  const adapter={
   doc(p){p=clean(p);const g=p.split('/');let topic=null;if(g.length===2)topic=NS+'r/'+g[1];else if(g.length===4&&g[2]==='players')topic=NS+'r/'+g[1]+'/p/'+g[3];if(!topic)throw new Error('path '+p);return{get:()=>getDoc(topic),set:async d=>{pub(topic,JSON.stringify(d),true)},onSnapshot:cb=>add(topic,(t,pl)=>cb({exists:true,data:()=>JSON.parse(pl)}))}},
@@ -74,13 +74,40 @@ function mqttConnect(url){return new Promise((res,rej)=>{const NS='kartukilat/v1
  const fail=()=>{if(dead)return;dead=true;clearTimeout(ct);clearInterval(pingT);clearTimeout(reT);try{ws&&ws.close()}catch(e){}rej(new Error('mqtt gagal'))};
  const open=()=>{clearTimeout(reT);let s;try{s=new WebSocket(url,'mqtt')}catch(e){if(ever){reT=setTimeout(open,2500);return}fail();return}ws=s;s.binaryType='arraybuffer';
   s.onopen=()=>{if(s!==ws)return;send(pkt(0x10,[...utf8('MQTT'),4,2,0,60,...utf8('wk-'+Math.random().toString(36).slice(2,10))]))};
-  s.onmessage=ev=>{if(s!==ws)return;const d=new Uint8Array(ev.data);if(!conn){if(d[0]===0x20&&d.length>=4&&d[3]===0){conn=true;ever=true;clearTimeout(ct);for(const f of listen.keys())sub(f);while(outbox.length)send(outbox.shift());clearInterval(pingT);pingT=setInterval(()=>{if(conn)send(Uint8Array.from([0xC0,0]))},25000);res(adapter)}else fail();return}onData(d)};
+  s.onmessage=ev=>{if(s!==ws)return;const d=new Uint8Array(ev.data);if(!conn){if(d[0]===0x20&&d.length>=4&&d[3]===0){conn=true;ever=true;clearTimeout(ct);for(const f of listen.keys())sub(f);for(const u of outbox.values())send(u);outbox.clear();clearInterval(pingT);pingT=setInterval(()=>{if(conn)send(Uint8Array.from([0xC0,0]))},25000);res(adapter)}else fail();return}onData(d)};
   s.onerror=()=>{};
   s.onclose=()=>{if(s!==ws)return;const was=conn;conn=false;clearInterval(pingT);if(dead)return;if(!ever&&!was){fail();return}reT=setTimeout(open,1500)};
-  ct=setTimeout(()=>{if(!conn&&s===ws)fail()},7000);
+  ct=setTimeout(()=>{if(!conn&&s===ws){if(!ever)fail();else try{s.close()}catch(e){}}},7000);
  };
  open()})}
-function onlineDB(){const urls=['wss://test.mosquitto.org:8081','wss://broker.hivemq.com:8884/mqtt'];return new Promise(res=>{let done=false,left=urls.length;const t=setTimeout(()=>{if(!done){done=true;res(null)}},8000);for(const u of urls)mqttConnect(u).then(db=>{if(done){db.close();return}done=true;clearTimeout(t);res(db)},()=>{if(--left===0&&!done){done=true;clearTimeout(t);res(null)}})})}
+function onlineDB(){return new Promise(boot=>{const urls=['wss://test.mosquitto.org:8081','wss://broker.hivemq.com:8884/mqtt'],conns=[],docSubs=[],colSubs=[],owned=new Map();let resolved=false,settled=false,left=urls.length,readyRes;
+ const ready=new Promise(r=>readyRes=r);
+ const notifyDoc=(rec,json)=>{if(json===rec.last)return;rec.last=json;try{rec.cb({exists:true,data:()=>JSON.parse(json)})}catch(e){}};
+ const emitCol=rec=>{const js=JSON.stringify([...rec.map.keys()].sort().map(k=>[k,rec.map.get(k)]));if(js===rec.last)return;rec.last=js;const docs=[...rec.map].sort((a,b)=>a[0]<b[0]?-1:1).map(([id,raw])=>({id,data:()=>JSON.parse(raw)}));try{rec.cb({docs,empty:!docs.length})}catch(e){}};
+ const subDoc=(b,rec)=>rec.offs.set(b,b.doc(rec.path).onSnapshot(n=>notifyDoc(rec,JSON.stringify(n.data()))));
+ const subCol=(b,rec)=>rec.offs.set(b,b.collection(rec.path).onSnapshot(n=>{for(const d of n.docs)rec.map.set(d.id,JSON.stringify(d.data()));emitCol(rec)}));
+ const attach=b=>{conns.push(b);docSubs.forEach(rec=>subDoc(b,rec));colSubs.forEach(rec=>subCol(b,rec));for(const[p,data]of owned)b.doc(p).set(JSON.parse(data))};
+ const adapter={
+  doc(p){return{
+   async set(d){owned.set(p,JSON.stringify(d));await Promise.all(conns.map(b=>b.doc(p).set(d)))},
+   get(){return new Promise(r=>{let pending=0,done=false;const queried=new Set();
+    const end=s=>{if(done)return;done=true;clearTimeout(soft);r(s)};
+    const fin=s=>{if(done)return;if(s.exists)return end(s);pending--;if(pending<=0&&settled)end({exists:false,data:()=>undefined})};
+    const query=b=>{queried.add(b);pending++;b.doc(p).get().then(fin,()=>fin({exists:false,data:()=>undefined}))};
+    const soft=setTimeout(()=>end({exists:false,data:()=>undefined}),10000);
+    conns.forEach(query);
+    ready.then(()=>{if(done)return;conns.forEach(b=>{if(!queried.has(b))query(b)});if(!conns.length||(pending<=0&&settled))end({exists:false,data:()=>undefined})});
+   })},
+   onSnapshot(cb){const rec={path:p,cb,offs:new Map(),last:null};docSubs.push(rec);conns.forEach(b=>subDoc(b,rec));return()=>{const i=docSubs.indexOf(rec);if(i>=0)docSubs.splice(i,1);for(const off of rec.offs.values())off()}}
+  }},
+  collection(p){return{
+   onSnapshot(cb){const rec={path:p,cb,offs:new Map(),map:new Map(),last:null};colSubs.push(rec);conns.forEach(b=>subCol(b,rec));return()=>{const i=colSubs.indexOf(rec);if(i>=0)colSubs.splice(i,1);for(const off of rec.offs.values())off()}}
+  }}
+ };
+ const settle=()=>{if(--left>0)return;settled=true;readyRes();if(!resolved&&!conns.length){resolved=true;boot(null)}};
+ const finish=()=>{if(resolved)return;resolved=true;boot(adapter)};
+ for(const u of urls)mqttConnect(u).then(b=>{if(resolved&&!conns.length){b.close();settle();return}const was=resolved;attach(b);settle();if(!was)finish()},()=>settle());
+})}
 const NAMA={r:'Merah',b:'Biru',g:'Hijau',y:'Kuning'},LBL={S:'⊘',R:'⇄','+':'+2',W:'★',F:'+4'};
 let db,code,S=null,P=[],subs=[],kilat=false,pick=false,sel=[],busy=false,err='',botT,LOCAL=false,ONLINE=false;
 const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
