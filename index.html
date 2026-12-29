@@ -49,7 +49,7 @@ function localDB(){let LS=null;try{LS=window.localStorage}catch(e){}const PRE='w
  const clean=p=>String(p).replace(/^\/+|\/+$/g,'');
  const listen=(p,cb)=>{const s={cb,read:readOf(p),on:true};subs.push(s);setTimeout(()=>{if(s.on)try{s.cb(s.read())}catch(e){}},0);return()=>{s.on=false}};
  return{doc(p){p=clean(p);return{get:async()=>docSnap(p),set:async d=>{sset(PRE+p,JSON.stringify(d));bump()},onSnapshot:cb=>listen(p,cb)}},collection(p){p=clean(p);return{onSnapshot:cb=>listen(p,cb)}}}}
-function mqttConnect(url){return new Promise((res,rej)=>{const NS='kartukilat/v1/',enc=new TextEncoder(),dec=new TextDecoder(),listen=new Map(),outbox=new Map();let ws=null,conn=false,ever=false,dead=false,pid=0,pingT=null,reT=null,ct=null;
+function mqttConnect(url,user,pass){return new Promise((res,rej)=>{const NS='kartukilat/v1/',enc=new TextEncoder(),dec=new TextDecoder(),listen=new Map(),outbox=new Map();let ws=null,conn=false,ever=false,dead=false,pid=0,pingT=null,reT=null,ct=null;
  const utf8=s=>{const b=enc.encode(s);return[b.length>>8,b.length&255,...b]};
  const vlen=n=>{const o=[];do{let d=n&127;n>>>=7;if(n)d|=128;o.push(d)}while(n);return o};
  const pkt=(h,b)=>Uint8Array.from([h,...vlen(b.length),...b]);
@@ -73,30 +73,32 @@ function mqttConnect(url){return new Promise((res,rej)=>{const NS='kartukilat/v1
  };
  const fail=()=>{if(dead)return;dead=true;clearTimeout(ct);clearInterval(pingT);clearTimeout(reT);try{ws&&ws.close()}catch(e){}rej(new Error('mqtt gagal'))};
  const open=()=>{clearTimeout(reT);let s;try{s=new WebSocket(url,'mqtt')}catch(e){if(ever){reT=setTimeout(open,2500);return}fail();return}ws=s;s.binaryType='arraybuffer';
-  s.onopen=()=>{if(s!==ws)return;send(pkt(0x10,[...utf8('MQTT'),4,2,0,60,...utf8('wk-'+Math.random().toString(36).slice(2,10))]))};
+  s.onopen=()=>{if(s!==ws)return;const fl=2|(user?0x80:0)|(pass?0x40:0),pl=[...utf8('wk-'+Math.random().toString(36).slice(2,10))];if(user)pl.push(...utf8(user));if(pass)pl.push(...utf8(pass));send(pkt(0x10,[...utf8('MQTT'),4,fl,0,60,...pl]))};
   s.onmessage=ev=>{if(s!==ws)return;const d=new Uint8Array(ev.data);if(!conn){if(d[0]===0x20&&d.length>=4&&d[3]===0){conn=true;ever=true;clearTimeout(ct);for(const f of listen.keys())sub(f);for(const u of outbox.values())send(u);outbox.clear();clearInterval(pingT);pingT=setInterval(()=>{if(conn)send(Uint8Array.from([0xC0,0]))},25000);res(adapter)}else fail();return}onData(d)};
   s.onerror=()=>{};
   s.onclose=()=>{if(s!==ws)return;const was=conn;conn=false;clearInterval(pingT);if(dead)return;if(!ever&&!was){fail();return}reT=setTimeout(open,1500)};
   ct=setTimeout(()=>{if(!conn&&s===ws){if(!ever)fail();else try{s.close()}catch(e){}}},7000);
  };
  open()})}
-function onlineDB(){return new Promise(boot=>{const urls=['wss://test.mosquitto.org:8081','wss://broker.hivemq.com:8884/mqtt'],conns=[],docSubs=[],colSubs=[],owned=new Map();let resolved=false,settled=false,left=urls.length,readyRes;
+function onlineDB(){return new Promise(boot=>{const BROKERS=[{u:'wss://demo.tbmq.io:443/mqtt',user:'demo'},{u:'wss://public.cloud.shiftr.io:443/mqtt',user:'public',pass:'public'},{u:'wss://broker.connectmq.com:8084/mqtt'},{u:'wss://test.mosquitto.org:8081'},{u:'wss://broker.hivemq.com:8884/mqtt'}],conns=[],docSubs=[],colSubs=[],owned=new Map(),getWaiters=new Set();let resolved=false,settled=false,left=BROKERS.length,readyRes;
  const ready=new Promise(r=>readyRes=r);
  const notifyDoc=(rec,json)=>{if(json===rec.last)return;rec.last=json;try{rec.cb({exists:true,data:()=>JSON.parse(json)})}catch(e){}};
  const emitCol=rec=>{const js=JSON.stringify([...rec.map.keys()].sort().map(k=>[k,rec.map.get(k)]));if(js===rec.last)return;rec.last=js;const docs=[...rec.map].sort((a,b)=>a[0]<b[0]?-1:1).map(([id,raw])=>({id,data:()=>JSON.parse(raw)}));try{rec.cb({docs,empty:!docs.length})}catch(e){}};
  const subDoc=(b,rec)=>rec.offs.set(b,b.doc(rec.path).onSnapshot(n=>notifyDoc(rec,JSON.stringify(n.data()))));
  const subCol=(b,rec)=>rec.offs.set(b,b.collection(rec.path).onSnapshot(n=>{for(const d of n.docs)rec.map.set(d.id,JSON.stringify(d.data()));emitCol(rec)}));
- const attach=b=>{conns.push(b);docSubs.forEach(rec=>subDoc(b,rec));colSubs.forEach(rec=>subCol(b,rec));for(const[p,data]of owned)b.doc(p).set(JSON.parse(data))};
+ const attach=b=>{conns.push(b);docSubs.forEach(rec=>subDoc(b,rec));colSubs.forEach(rec=>subCol(b,rec));for(const[p,data]of owned)b.doc(p).set(JSON.parse(data));for(const fn of getWaiters)try{fn(b)}catch(e){}};
  const adapter={
   doc(p){return{
    async set(d){owned.set(p,JSON.stringify(d));await Promise.all(conns.map(b=>b.doc(p).set(d)))},
    get(){return new Promise(r=>{let pending=0,done=false;const queried=new Set();
-    const end=s=>{if(done)return;done=true;clearTimeout(soft);r(s)};
+    const end=s=>{if(done)return;done=true;clearTimeout(soft);getWaiters.delete(onAttach);r(s)};
     const fin=s=>{if(done)return;if(s.exists)return end(s);pending--;if(pending<=0&&settled)end({exists:false,data:()=>undefined})};
     const query=b=>{queried.add(b);pending++;b.doc(p).get().then(fin,()=>fin({exists:false,data:()=>undefined}))};
-    const soft=setTimeout(()=>end({exists:false,data:()=>undefined}),10000);
+    const onAttach=b=>{if(!done&&!queried.has(b))query(b)};
+    const soft=setTimeout(()=>end({exists:false,data:()=>undefined}),5000);
+    getWaiters.add(onAttach);
     conns.forEach(query);
-    ready.then(()=>{if(done)return;conns.forEach(b=>{if(!queried.has(b))query(b)});if(!conns.length||(pending<=0&&settled))end({exists:false,data:()=>undefined})});
+    ready.then(()=>{if(!done&&!conns.length)end({exists:false,data:()=>undefined})});
    })},
    onSnapshot(cb){const rec={path:p,cb,offs:new Map(),last:null};docSubs.push(rec);conns.forEach(b=>subDoc(b,rec));return()=>{const i=docSubs.indexOf(rec);if(i>=0)docSubs.splice(i,1);for(const off of rec.offs.values())off()}}
   }},
@@ -106,7 +108,7 @@ function onlineDB(){return new Promise(boot=>{const urls=['wss://test.mosquitto.
  };
  const settle=()=>{if(--left>0)return;settled=true;readyRes();if(!resolved&&!conns.length){resolved=true;boot(null)}};
  const finish=()=>{if(resolved)return;resolved=true;boot(adapter)};
- for(const u of urls)mqttConnect(u).then(b=>{if(resolved&&!conns.length){b.close();settle();return}const was=resolved;attach(b);settle();if(!was)finish()},()=>settle());
+ for(const {u,user,pass} of BROKERS)mqttConnect(u,user,pass).then(b=>{if(resolved&&!conns.length){b.close();settle();return}const was=resolved;attach(b);settle();if(!was)finish()},()=>settle());
 })}
 const NAMA={r:'Merah',b:'Biru',g:'Hijau',y:'Kuning'},LBL={S:'⊘',R:'⇄','+':'+2',W:'★',F:'+4'};
 let db,code,S=null,P=[],subs=[],kilat=false,pick=false,sel=[],busy=false,err='',botT,LOCAL=false,ONLINE=false;
@@ -179,7 +181,7 @@ function drawM(e){const cur=S.players[S.turn],mine=cur.id===me&&!S.winner,col=id
 const face=(c,a='')=>`<button class="c ${c[0]}" ${a}>${LBL[c[1]]||c[1]}</button>`;
 function render(){const e=err?`<p role="alert">⚠️ ${esc(err)}</p>`:'';
  if(!code){if(document.getElementById('nm')){document.getElementById('er').innerHTML=e;return}
-  $.innerHTML=`<h1>⚡ Kartu Kilat</h1><input id="nm" placeholder="Namamu" maxlength="12" value="${esc(get('wk_nm')||'')}"><br><button onclick="join(true)">Buat ruang Kartu Kilat</button><button onclick="join(true,'m')">Buat ruang Juragan Kota</button><p>atau gabung:</p><input id="kd" placeholder="Kode" maxlength="4" size="6"><button onclick="join()">Gabung</button><div id="er">${e}</div>${ONLINE?'<p style="font-size:12px;opacity:.75">Mode online: pemain di perangkat lain bisa gabung dengan kode ruang.</p>':LOCAL?'<p style="font-size:12px;opacity:.75">Mode lokal: tanpa server — sinkron antar tab browser di perangkat ini. Buka tab baru untuk pemain lain, atau tambah bot saat mulai.</p>':''}`;return}
+  $.innerHTML=`<h1>⚡ Kartu Kilat</h1><input id="nm" placeholder="Namamu" maxlength="12" value="${esc(get('wk_nm')||'')}"><br><button onclick="join(true)">Buat ruang Kartu Kilat</button><button onclick="join(true,'m')">Buat ruang Juragan Kota</button><p>atau gabung:</p><input id="kd" placeholder="Kode" maxlength="4" size="6"><button onclick="join()">Gabung</button><div id="er">${e}</div>${ONLINE?'<p style="font-size:12px;opacity:.75">Mode online: pemain di perangkat lain bisa gabung dengan kode ruang.</p>':LOCAL?'<p style="font-size:12px;opacity:.75">Mode lokal: tanpa server — sinkron antar tab browser di perangkat ini. Buka tab baru untuk pemain lain, atau tambah bot saat mulai.</p><button onclick="location.reload()" style="font-size:13px;padding:8px 12px">🔄 Coba sambung online lagi</button>':''}`;return}
  if(!S){$.innerHTML='Memuat ruang…'+e;return}
  if(!S.started){sel=[];pick=false;$.innerHTML=`<p>${S.mode==='m'?'🏙️ Juragan Kota':'⚡ Kartu Kilat'} · Kode ruang</p><h1>${code}</h1>${LOCAL?'<p style="font-size:12px;opacity:.75">Mode lokal: pemain lain bisa gabung lewat tab lain di browser ini.</p>':''}${P.map(p=>`<div class="p">${esc(p.name)}</div>`).join('')}${S.host===me?'<p><button onclick="start(0)">Mulai</button><button onclick="start(1)">+1 bot</button><button onclick="start(4)">Isi penuh bot</button></p>':'<p>Menunggu pembuat ruang memulai…</p>'}${e}`;return}
  if(S.mode==='m')return drawM(e);

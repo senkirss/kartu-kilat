@@ -25,10 +25,14 @@ Tidak perlu akun atau instalasi. Koneksi awal ke broker publik biasanya 1–4 de
 ## Cara kerja singkat
 
 - Seluruh game ada di satu file `index.html` (tanpa build step, tanpa dependensi).
-- Sinkronisasi online memakai broker MQTT publik lewat WebSocket aman (`wss://`), dengan pesan *retained* sebagai penyimpan state ruang:
+- Sinkronisasi online memakai broker MQTT publik lewat WebSocket aman (`wss://`), dengan pesan *retained* sebagai penyimpan state ruang. Beberapa broker dicoba bersamaan, termasuk yang berada di port 443 (ramah jaringan kantor/kampus):
+  - `wss://demo.tbmq.io:443/mqtt` (port 443)
+  - `wss://public.cloud.shiftr.io:443/mqtt` (port 443)
+  - `wss://broker.connectmq.com:8084/mqtt`
   - `wss://test.mosquitto.org:8081`
   - `wss://broker.hivemq.com:8884/mqtt`
 - Semua broker yang bisa dijangkau dipakai bersamaan (subscribe + publish ke semuanya), jadi pemain tetap sinkron walau sebagian broker sedang tidak bisa diakses.
+- Kalau semua broker gagal (mis. jaringan memblokir semuanya), game masuk mode lokal dan menampilkan tombol **🔄 Coba sambung online lagi**.
 - Kalau lingkungan menyediakan `window.claude.use('db')`, database itu yang dipakai lebih dulu.
 - Kalau internet/broker tidak tersedia, otomatis jatuh ke mode lokal (`localStorage` + `BroadcastChannel`).
 - Kode ruang hanya 4 karakter dan data tersimpan di broker publik — cocok untuk main santai, bukan untuk data sensitif.
